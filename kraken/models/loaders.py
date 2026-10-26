@@ -24,6 +24,26 @@ _T_tasks = NewType('_T_tasks', Literal['segmentation', 'recognition', 'reading_o
 __all__ = ['load_models', 'load_coreml', 'load_safetensors']
 
 
+def _is_pretrain_mask_head_key(key: str) -> bool:
+    """
+    Returns True for weights of the training-only Wav2Vec2Mask pretraining head.
+
+    A model exported while the pretraining mask layer was still in the graph
+    embeds its weights in the serialized CoreML protobuf even though the VGSL
+    spec no longer contains a `W{...}` block. The inference model therefore has
+    no such parameters, and these weights are safe to drop when loading. The
+    names match exactly what the `._coreml` weight parsers emit for the mask
+    head's embedding and inner-product graph layers.
+    """
+    # mask head parameters produced by `_coreml_wav2vec2mask`
+    if key.startswith('nn._wave2vec2mask.'):
+        return True
+    # generic inner-product parser emits `nn.<layer>.lin.*` where the mask
+    # head's graph layer is named `*_wave2vec2_lin`
+    name, sep, _ = key.partition('.lin.')
+    return bool(sep) and name.endswith('_wave2vec2')
+
+
 def load_models(path: Union[str, 'PathLike'], tasks: Optional[Sequence[_T_tasks]] = None) -> list[BaseModel]:
     """
     Tries all loaders in sequence to deserialize models found in file at path.
@@ -229,10 +249,19 @@ def load_coreml(path: Union[str, PathLike], tasks: Optional[Sequence[_T_tasks]] 
     for cml_parser in _coreml_parsers:
         weights.update(cml_parser(spec))
 
+    # Load non-strict so that a pretraining mask head embedded in the serialized
+    # graph (but absent from the inference spec) does not fail the whole load.
     try:
-        model.load_state_dict(weights)
+        missing, unexpected = model.load_state_dict(weights, strict=False)
     except Exception as e:
         raise ValueError(f'Failed to load weights from CoreML model {path}: {e}') from e
+    # Ignore weights of an orphaned pretraining mask head; keep raising for any
+    # other missing/unexpected key so genuinely broken files still fail loudly.
+    unexpected = [k for k in unexpected if not _is_pretrain_mask_head_key(k)]
+    if missing or unexpected:
+        raise ValueError(f'Failed to load weights from CoreML model {path}: '
+                         f'Missing key(s) in state_dict: {list(missing)}; '
+                         f'Unexpected key(s) in state_dict: {unexpected}')
     models.append(model)
 
     # construct additional models if auxiliary layers are defined.

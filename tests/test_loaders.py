@@ -16,6 +16,8 @@ from safetensors.torch import save_file, load_file
 
 from kraken.models.utils import create_model
 from kraken.models import load_models, write_safetensors
+from kraken.models import _coreml
+from kraken.models._coreml import _coreml_parsers
 from kraken.models.loaders import load_coreml, load_safetensors
 
 thisfile = Path(__file__).resolve().parent
@@ -196,6 +198,48 @@ class TestLoadModels(unittest.TestCase):
             self.assertEqual(len(models), 1)
             self.assertEqual(models[0].model_type, ['recognition'])
             self.assertTrue(models[0].codec.c2l)
+
+    def test_load_coreml_ignores_pretrain_mask_head(self):
+        """
+        A CoreML model exported while the pretraining mask layer was still in
+        the graph (orphaned wav2vec2mask weights, absent from the inference
+        spec) loads successfully, the mask-head weights are not loaded, and
+        every real parameter is present.
+        """
+        from unittest.mock import patch
+
+        real_parsers = _coreml_parsers
+
+        def mask_head_parser(spec):
+            return {'nn._wave2vec2mask.mask_emb.weight': torch.zeros(1),
+                    'nn._wave2vec2mask.project_q.weight': torch.zeros(1),
+                    'nn._wave2vec2mask.project_q.bias': torch.zeros(1),
+                    'nn.wav2vec2mask_wave2vec2.lin.weight': torch.zeros(1),
+                    'nn.wav2vec2mask_wave2vec2.lin.bias': torch.zeros(1)}
+
+        with patch.object(_coreml, '_coreml_parsers', real_parsers + [mask_head_parser]):
+            models = load_coreml(resources / 'overfit.mlmodel')
+        self.assertEqual(len(models), 1)
+        params = [name for name, _ in models[0].named_parameters()]
+        self.assertFalse(any('wave2vec2mask' in name for name in params))
+        # no real parameter may be lost by filtering the mask head
+        reference = load_coreml(resources / 'overfit.mlmodel')
+        self.assertEqual(params, [name for name, _ in reference[0].named_parameters()])
+
+    def test_load_coreml_rejects_other_unexpected_weights(self):
+        """
+        Unexpected weights that are *not* the pretraining mask head still make
+        loading fail loudly, so genuinely broken files are not silently loaded.
+        """
+        from unittest.mock import patch
+
+        def bogus_parser(spec):
+            # a key that does not correspond to any model parameter
+            return {'nn.nonexistent_layer.weight': torch.zeros(1)}
+
+        with patch.object(_coreml, '_coreml_parsers', _coreml_parsers + [bogus_parser]):
+            with raises(ValueError, match='Failed to load weights from CoreML model'):
+                load_coreml(resources / 'overfit.mlmodel')
 
 
 class TestVersionCompatibility(unittest.TestCase):
